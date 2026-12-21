@@ -1,0 +1,185 @@
+{%- set otel_cfg = otel | default({}) %}
+{%- set otel_service_name = otel_cfg.service_name | default(ecs.task_definition_name) %}
+{%- set otel_env_name = otel_cfg.environment | default({'stag': 'staging', 'prod': 'production', 'dev': 'development'}.get(env, env)) %}
+{%- set otel_require = '--require /otel-auto-instrumentation-nodejs/autoinstrumentation.js' %}
+{%- set user_env_names = (environment | default([])) | map(attribute='name') | list %}
+task-definition:
+  family: {{ ecs.task_definition_name }}
+  {%- if ecs.execution_role_name is defined %}
+  executionRoleArn: "{{ ecs.execution_role_name }}"
+  {%- endif %}
+  {%- if ecs.task_role_name is defined %}
+  taskRoleArn: "{{ ecs.task_role_name }}"
+  {%- endif %}
+  volumes:
+    - name: otel-auto
+      host: {}
+  placementConstraints: []
+  networkMode: {{ ecs.networkMode | default('bridge') }}
+  requiresCompatibilities:
+    - EC2
+  containerDefinitions:
+    - name: {{ ecs.container_name if ecs.container_name is defined else ecs.task_definition_name }}
+      image: dummy
+      cpu: {{ ecs.cpu }}
+      memory: {{ ecs.memory }}
+      {%- if ecs.gpu is defined %}
+      resourceRequirements:
+        - type: GPU
+          value: "{{ ecs.gpu }}"
+      {%- endif %}
+      portMappings:
+      {%- for portMapping in portMappings %}
+        - containerPort: {{ portMapping.containerPort }}
+          hostPort: {{ portMapping.hostPort }}
+          protocol: {{ portMapping.protocol | default('tcp') }}
+          {% if portMapping.appProtocol is defined %}
+          appProtocol: {{ portMapping.appProtocol }}
+          {% endif %}
+      {%- endfor %}
+      essential: true
+      dependsOn:
+        - containerName: otel-init
+          condition: SUCCESS
+      environment:
+      {%- for e in environment | default([]) %}
+        {%- if e.name == 'NODE_OPTIONS' %}
+        - name: NODE_OPTIONS
+          value: "{{ e.value | string }} {{ otel_require }}"
+        {%- else %}
+        - name: {{ e.name }}
+          value: "{{ e.value | string }}"
+        {%- endif %}
+      {%- endfor %}
+      {%- if 'NODE_OPTIONS' not in user_env_names %}
+        - name: NODE_OPTIONS
+          value: "{{ otel_require }}"
+      {%- endif %}
+      {%- for item in [
+          ('OTEL_SERVICE_NAME', otel_service_name),
+          ('OTEL_TRACES_EXPORTER', 'otlp'),
+          ('OTEL_METRICS_EXPORTER', 'none'),
+          ('OTEL_LOGS_EXPORTER', 'none'),
+          ('OTEL_EXPORTER_OTLP_ENDPOINT', otel_cfg.endpoint | default('')),
+          ('OTEL_EXPORTER_OTLP_PROTOCOL', 'http/protobuf'),
+          ('OTEL_RESOURCE_ATTRIBUTES', 'deployment.environment=' ~ otel_env_name),
+          ('OTEL_NODE_RESOURCE_DETECTORS', 'env,host,os'),
+          ('DD_TRACE_ENABLED', 'false'),
+        ] %}
+        {%- if item[0] not in user_env_names %}
+        - name: {{ item[0] }}
+          value: "{{ item[1] }}"
+        {%- endif %}
+      {%- endfor %}
+      mountPoints:
+        - sourceVolume: otel-auto
+          containerPath: /otel-auto-instrumentation-nodejs
+          readOnly: true
+      {%- for mountPoint in mountPoints | default([]) %}
+        - sourceVolume: {{ mountPoint.sourceVolume }}
+          containerPath: {{ mountPoint.containerPath }}
+          readOnly: {{ mountPoint.readOnly | default(false) }}
+      {%- endfor %}
+      {%- if volumesFrom is defined %}
+      volumesFrom:
+      {%- for volumeFrom in volumesFrom | default([]) %}
+        - sourceContainer: {{ volumeFrom.sourceContainer }}
+          readOnly: {{ volumeFrom.readOnly | default(false) }}
+      {%- endfor %}
+      {%- endif %}
+      {%- if secrets is defined %}
+      secrets:
+      {%- for secret in secrets | default([]) %}
+        - name: {{ secret.name }}
+          valueFrom: "{{ secret.valueFrom }}"
+      {%- endfor %}
+      {%- endif %}
+      {%- if command is defined %}
+      command:
+      {%- for cmd in command | default([]) %}
+        - {{ cmd }}
+      {%- endfor %}
+      {%- endif %}
+      {%- if linuxParameters is defined %}
+      linuxParameters:
+        {%- if linuxParameters.capabilities is defined %}
+        capabilities:
+          add:
+          {%- for cap in linuxParameters.capabilities.add | default([]) %}
+            - {{ cap }}
+          {%- endfor %}
+          drop:
+          {%- for cap in linuxParameters.capabilities.drop | default([]) %}
+            - {{ cap }}
+          {%- endfor %}
+        {%- endif %}
+        {%- if linuxParameters.devices is defined %}
+        devices:
+        {%- for device in linuxParameters.devices | default([]) %}
+          - hostPath: {{ device.hostPath }}
+            containerPath: {{ device.containerPath }}
+            permissions:
+              - {{ device.permissions | default('') }}
+        {%- endfor %}
+        {%- endif %}
+        {%- if linuxParameters.initProcessEnabled is defined %}
+        initProcessEnabled: {{ linuxParameters.initProcessEnabled }}
+        {%- endif %}
+        {%- if linuxParameters.maxSwap is defined or linuxParameters.sharedMemorySize is defined or linuxParameters.swappiness is defined or linuxParameters.tmpfs is defined %}
+        maxSwap: {{ linuxParameters.maxSwap | default(0) }}
+        sharedMemorySize: {{ linuxParameters.sharedMemorySize | default(0) }}
+        swappiness: {{ linuxParameters.swappiness | default(0) }}
+        {%- endif %}
+        {%- if linuxParameters.tmpfs is defined %}
+        tmpfs:
+        {%- for tmpfs in linuxParameters.tmpfs | default([]) %}
+          - containerPath: {{ tmpfs.containerPath }}
+            size: {{ tmpfs.size | default(0) }}
+            mountOptions:
+            {%- for option in tmpfs.mountOptions | default([]) %}
+              - {{ option }}
+            {%- endfor %}
+        {%- endfor %}
+        {%- endif %}
+      {%- endif %}
+      {%- if ulimits is defined %}
+      ulimits:
+      {%- for ulimit in ulimits | default([]) %}
+        - name: {{ ulimit.name }}
+          softLimit: {{ ulimit.softLimit }}
+          hardLimit: {{ ulimit.hardLimit }}
+      {%- endfor %}
+      {%- endif %}
+      dockerLabels:
+        com.datadoghq.tags.env: {{ env }}
+        com.datadoghq.tags.service: {{ ecs.task_definition_name | default('') }}
+        com.datadoghq.tags.version: "{{ build_version|string|default('latest') }}"
+      logConfiguration:
+        secretOptions: []
+        logDriver: awslogs
+        options:
+          awslogs-group: /ecs/{{ ecs.task_definition_name | default('default_task_definition_name') }}
+          awslogs-region: ap-southeast-1
+          awslogs-stream-prefix: {{ ecs.task_definition_name | default('default_task_definition_name') }}-log-stream
+    - name: otel-init
+      image: otel/autoinstrumentation-nodejs:{{ otel_cfg.image_tag | default('0.72.0') }}
+      essential: false
+      cpu: 0
+      memory: 64
+      entryPoint:
+        - "cp"
+      command:
+        - "-r"
+        - "/autoinstrumentation/."
+        - "/otel-auto-instrumentation-nodejs"
+      mountPoints:
+        - sourceVolume: otel-auto
+          containerPath: /otel-auto-instrumentation-nodejs
+          readOnly: false
+      logConfiguration:
+        secretOptions: []
+        logDriver: awslogs
+        options:
+          awslogs-group: /ecs/{{ ecs.task_definition_name | default('default_task_definition_name') }}
+          awslogs-region: ap-southeast-1
+          awslogs-stream-prefix: otel-init
